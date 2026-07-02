@@ -51,6 +51,7 @@ class RealEstateVoicePipeline:
         # VAD noise & debounce settings
         self.vad_threshold = int(os.getenv("VAD_THRESHOLD", "350"))
         self.min_speech_frames = int(os.getenv("VAD_MIN_SPEECH_FRAMES", "8"))
+        self.vad_silence_timeout = float(os.getenv("VAD_SILENCE_TIMEOUT_SEC", "0.8"))
         self.active_frames = 0
 
         # FIX: guards end_call() against concurrent invocation
@@ -145,9 +146,9 @@ class RealEstateVoicePipeline:
                 if len(self.audio_buffer) > onset_bytes:
                     self.audio_buffer = self.audio_buffer[-onset_bytes:]
 
-        # Trigger response if user finished speaking (1.5s of silence after speech)
-        if self.speech_detected and self.silence_seconds >= 1.5:
-            logger.info("VAD: Speech ended (1.5s silence detected). Triggering response.")
+        # Trigger response if user finished speaking
+        if self.speech_detected and self.silence_seconds >= self.vad_silence_timeout:
+            logger.info("VAD: Speech ended (%fs silence detected). Triggering response.", self.vad_silence_timeout)
             self._reset_vad_state()
             audio_to_process = self._take_buffer()
             self._trigger_response(audio_to_process)
@@ -212,18 +213,22 @@ class RealEstateVoicePipeline:
             if not transcript or len(transcript.strip()) < 2:
                 return
 
+            # Apply text normalization regex layer to catch phonetic blunders (e.g. 200 gaj variations)
+            from app.utils.text_normalization import normalize_stt_transcript
+            transcript = normalize_stt_transcript(transcript)
+
             logger.info("User said: %s", transcript)
 
+            tts_provider = os.getenv("TTS_PROVIDER", "edge-tts").lower()
             sarvam_api_key = os.getenv("SARVAM_API_KEY")
-            if sarvam_api_key:
+            elevenlabs_api_key = os.getenv("ELEVENLABS_API_KEY")
+
+            if tts_provider == "sarvam" and sarvam_api_key:
                 await self._stream_agent_turn_and_tts(transcript)
+            elif tts_provider == "elevenlabs" and elevenlabs_api_key:
+                await self._stream_agent_turn_and_elevenlabs_tts(transcript)
             else:
-                response = await loop.run_in_executor(
-                    None,
-                    lambda: self.agent.process_turn(transcript)
-                )
-                logger.info("Agent says: %s", response[:80])
-                await self._synthesize_and_send(response)
+                await self._stream_agent_turn_and_sentence_tts(transcript)
 
             if self.agent.is_complete:
                 await self.end_call()
@@ -342,6 +347,149 @@ class RealEstateVoicePipeline:
         except Exception as ws_err:
             logger.exception("Failed to run streaming turn: %s", ws_err)
             # Safe sequential fallback if streaming connection fails
+            response = await asyncio.get_running_loop().run_in_executor(
+                None,
+                lambda: self.agent.process_turn(transcript)
+            )
+            await self._synthesize_and_send(response)
+
+    async def _stream_agent_turn_and_elevenlabs_tts(self, transcript: str):
+        """
+        Stream agent response text chunks from Groq LLM and stream audio chunks from ElevenLabs TTS WebSocket API.
+        """
+        elevenlabs_api_key = os.getenv("ELEVENLABS_API_KEY")
+        voice_id = os.getenv("ELEVENLABS_VOICE_ID", "21m00Tcm4TlvDq8ikWAM")
+        
+        # ElevenLabs secure websocket text-to-speech stream endpoint
+        tts_ws_url = f"wss://api.elevenlabs.io/v1/text-to-speech/{voice_id}/stream-input?model_id=eleven_multilingual_v2"
+        headers = {"xi-api-key": elevenlabs_api_key}
+
+        logger.info("Opening ElevenLabs TTS WebSocket connection...")
+
+        try:
+            tts_ws = await asyncio.wait_for(
+                websockets.connect(tts_ws_url, additional_headers=headers),
+                timeout=TTS_CONNECT_TIMEOUT_SEC
+            )
+            async with tts_ws:
+                # Send initial setup message with settings
+                setup_msg = {
+                    "text": " ",
+                    "voice_settings": {
+                        "stability": 0.5,
+                        "similarity_boost": 0.8
+                    },
+                    "generation_config": {
+                        "chunk_length_schedule": [120, 160, 250, 290]
+                    },
+                    "xi_api_key": elevenlabs_api_key
+                }
+                await tts_ws.send(json.dumps(setup_msg))
+
+                sender_done = False
+
+                async def sender_task():
+                    nonlocal sender_done
+                    try:
+                        async for text_chunk in self.agent.process_turn_stream(transcript):
+                            if text_chunk:
+                                msg = {
+                                    "text": text_chunk,
+                                    "try_trigger_generation": True
+                                }
+                                await tts_ws.send(json.dumps(msg))
+                        
+                        await tts_ws.send(json.dumps({"text": ""}))
+                    except Exception as sender_err:
+                        logger.error("ElevenLabs TTS stream sender failed: %s", sender_err)
+                        raise
+                    finally:
+                        sender_done = True
+
+                async def receiver_task():
+                    try:
+                        while True:
+                            try:
+                                timeout_sec = 2.0 if sender_done else 15.0
+                                msg = await asyncio.wait_for(tts_ws.recv(), timeout=timeout_sec)
+                                data = json.loads(msg)
+                                
+                                audio_b64 = data.get("audio", "")
+                                if audio_b64 and self.websocket:
+                                    mp3_bytes = base64.b64decode(audio_b64)
+                                    decoded = miniaudio.decode(
+                                        mp3_bytes,
+                                        output_format=miniaudio.SampleFormat.SIGNED16,
+                                        nchannels=1,
+                                        sample_rate=8000
+                                    )
+                                    pcm_bytes = decoded.samples.tobytes()
+                                    pcm_b64 = base64.b64encode(pcm_bytes).decode()
+                                    
+                                    payload = {
+                                        "event": "media",
+                                        "stream_sid": self.stream_sid,
+                                        "media": {"payload": pcm_b64},
+                                    }
+                                    await self._send_to_exotel(payload)
+                                
+                                if data.get("isFinal") or (sender_done and not audio_b64):
+                                    logger.info("ElevenLabs TTS indicates stream completed.")
+                                    break
+                            except asyncio.TimeoutError:
+                                if sender_done:
+                                    logger.info("Timeout waiting for final ElevenLabs TTS chunks. Ending turn.")
+                                    break
+                            except websockets.exceptions.ConnectionClosed:
+                                logger.info("ElevenLabs TTS connection closed.")
+                                break
+                    except Exception as receiver_err:
+                        logger.error("ElevenLabs TTS stream receiver failed: %s", receiver_err)
+                        raise
+
+                await asyncio.gather(sender_task(), receiver_task())
+                logger.info("ElevenLabs TTS streaming turn finished.")
+
+        except Exception as ws_err:
+            logger.exception("Failed to run ElevenLabs streaming turn: %s", ws_err)
+            response = await asyncio.get_running_loop().run_in_executor(
+                None,
+                lambda: self.agent.process_turn(transcript)
+            )
+            await self._synthesize_and_send(response)
+
+    async def _stream_agent_turn_and_sentence_tts(self, transcript: str):
+        """
+        Stream agent response text chunks from Groq LLM, group them into sentences,
+        and synthesize/stream them immediately to minimize latency.
+        """
+        logger.info("Starting sentence-level streaming TTS...")
+        import re
+        try:
+            sentence_buffer = ""
+            sentence_delimiters = re.compile(r"[।\n.!?]+")
+            
+            async for text_chunk in self.agent.process_turn_stream(transcript):
+                sentence_buffer += text_chunk
+                
+                matches = list(sentence_delimiters.finditer(sentence_buffer))
+                if matches:
+                    last_end = 0
+                    for match in matches:
+                        start, end = match.span()
+                        sentence = sentence_buffer[last_end:end].strip()
+                        if len(sentence) > 1:
+                            logger.info("Synthesizing sentence: %s", sentence)
+                            await self._synthesize_and_send(sentence)
+                        last_end = end
+                    sentence_buffer = sentence_buffer[last_end:]
+            
+            if sentence_buffer.strip():
+                logger.info("Synthesizing final sentence: %s", sentence_buffer.strip())
+                await self._synthesize_and_send(sentence_buffer.strip())
+                
+        except Exception as e:
+            logger.exception("Failed in sentence-level streaming TTS: %s", e)
             response = await asyncio.get_running_loop().run_in_executor(
                 None,
                 lambda: self.agent.process_turn(transcript)

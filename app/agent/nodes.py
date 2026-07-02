@@ -14,9 +14,55 @@ MAX_NODE_TURNS = 3   # Max attempts before moving on
 MAX_FALLBACKS = 2    # Max consecutive misunderstandings
 
 
+def build_state_context(state: ConversationState) -> str:
+    """
+    Build a dynamic state context appended to the system prompt.
+    Implements progressive confirmation, adaptive listening for repeating digits,
+    and conversational, rephrased error recovery.
+    """
+    name = state.get("customer_name")
+    loc = state.get("preferred_location")
+    size = state.get("plot_size_preference")
+    budget = state.get("budget_raw")
+    
+    context = "\n\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+    context += "CURRENT COLLECTED DATA (use this to confirm details, do NOT make up values):\n"
+    context += f"- customer_name:        {name if name else 'अभी नहीं बताया'}\n"
+    context += f"- preferred_location:   {loc if loc else 'अभी नहीं बताया'}\n"
+    context += f"- plot_size_preference: {size if size else 'अभी नहीं बताया'}\n"
+    context += f"- budget_raw:           {budget if budget else 'अभी नहीं बताया'}\n"
+    context += "━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
+    
+    # 1. PROGRESSIVE CONFIRMATION RULES
+    context += "PROGRESSIVE CONFIRMATION INSTRUCTIONS:\n"
+    if state["current_node"] == "collect_location" and name:
+        context += f"- Confirmed Name: {name}. Implicitly confirm the name in your greeting/acknowledgement before asking for the location. Example: '{name} जी, बहुत अच्छा नाम है! आप किस शहर या एरिया में प्लॉट देखना चाहते हैं?'\n"
+    elif state["current_node"] == "collect_plot_size" and loc:
+        context += f"- Confirmed Location: {loc}. Implicitly confirm the location before asking for the size. Example: '{loc} में प्लॉट? बहुत बढ़िया पसंद है! और आपको कितने गज या स्क्वायर फीट का प्लॉट चाहिए?'\n"
+    elif state["current_node"] == "collect_budget" and size:
+        context += f"- Confirmed Plot Size: {size}. Implicitly confirm the plot size before asking for the budget. Example: '{size} का प्लॉट? बिल्कुल सही! और आपका अनुमानित बजट क्या है?'\n"
+    elif state["current_node"] == "confirm_details" and budget:
+        context += f"- Confirmed Budget: {budget}. Implicitly confirm the budget as you transition to details confirmation summary.\n"
+
+    # 2. ADAPTIVE DIGIT LISTENING RULES
+    if state["node_turn_count"] >= 1 and state["current_node"] in ["collect_plot_size", "collect_budget"]:
+        context += "\n⚠️ ADAPTIVE LISTENING MODE ACTIVE:\n"
+        context += "- The user is repeating a numeric value (budget or size). Listen strictly for simple numbers or digits (e.g. '50', '200', 'सौ', 'लाख'). Do not expect long sentences.\n"
+        context += "- Keep your question extremely simple, direct, and focused solely on the numbers. Example: 'कृपया मुझे सिर्फ संख्या में बजट बताएं, जैसे 50 लाख?'\n"
+
+    # 3. GRACEFUL ERROR HANDLING (REPHRASING retry turns)
+    if state["node_turn_count"] >= 1:
+        context += "\n⚠️ GRACEFUL RECOVERY MODE:\n"
+        context += "- This is a repeated attempt to get information. Do NOT repeat the exact previous question or sound like a test.\n"
+        context += "- Rephrase the question in a simpler, warmer, and more conversational way to reduce user frustration.\n"
+
+    return context
+
+
 def _call_llm(node: str, state: ConversationState, user_input: str) -> dict:
     """Call Groq LLM with node-specific Hindi prompt and return parsed JSON."""
-    system_prompt = PROMPTS.get(node, PROMPTS["fallback"])
+    base_prompt = PROMPTS.get(node, PROMPTS["fallback"])
+    system_prompt = base_prompt + build_state_context(state)
     messages = state["messages"] + [{"role": "user", "content": user_input}]
 
     try:
@@ -173,6 +219,30 @@ def node_collect_budget(state: ConversationState, user_input: str) -> Conversati
     return state, response
 
 
+def is_affirmative_input(user_input: str) -> bool:
+    """Helper to check if the user is confirming or negating details, supporting Devanagari and Roman script."""
+    input_clean = user_input.lower().strip()
+    
+    # Check for explicit negations first
+    negations = ["nahi", "nahin", "no", "not", "galat", "wrong", "change", "नहीं", "ना", "गलत", "बदलो"]
+    if any(word in input_clean for word in negations):
+        return False
+        
+    # Check for affirmatives
+    affirmatives = [
+        "haan", "yes", "theek", "sahi", "bilkul", "correct", "okay", "ok", "ha",
+        "हाँ", "हा", "सही", "ठीक", "बिल्कुल", "जी"
+    ]
+    
+    import re
+    for word in affirmatives:
+        pattern = r"\b" + re.escape(word) + r"\b"
+        if re.search(pattern, input_clean) or word in input_clean.split():
+            return True
+            
+    return False
+
+
 def node_confirm_details(state: ConversationState, user_input: str) -> ConversationState:
     result = _call_llm("confirm_details", state, user_input)
     response = result.get("agent_response", "क्या आपकी सारी डिटेल्स सही हैं?")
@@ -182,9 +252,8 @@ def node_confirm_details(state: ConversationState, user_input: str) -> Conversat
     state["transcript"] = _update_transcript(state, user_input, response)
     state["turn_count"] += 1
 
-    # Check if user confirmed (haan, yes, theek hai, sahi hai, bilkul)
-    affirmatives = ["haan", "yes", "theek", "sahi", "bilkul", "correct", "ha ", "ha,", "okay", "ok"]
-    if any(word in user_input.lower() for word in affirmatives):
+    # Check if user confirmed using robust helper
+    if is_affirmative_input(user_input):
         state["current_node"] = "farewell"
     else:
         # User wants to correct something — go back to name

@@ -131,7 +131,8 @@ class ConversationAgent:
         """
         current_node = self.state["current_node"]
         from app.agent.prompts import PROMPTS
-        system_prompt = PROMPTS.get(current_node, PROMPTS["fallback"])
+        from app.agent.nodes import build_state_context
+        system_prompt = PROMPTS.get(current_node, PROMPTS["fallback"]) + build_state_context(self.state)
         
         # Append user message
         if user_input:
@@ -187,7 +188,7 @@ class ConversationAgent:
             
         # Update state based on the current node (exact logic from nodes.py)
         self.state["messages"].append({"role": "assistant", "content": response_text})
-        from app.agent.nodes import _update_transcript, MAX_NODE_TURNS, MAX_FALLBACKS
+        from app.agent.nodes import _update_transcript, MAX_NODE_TURNS, MAX_FALLBACKS, is_affirmative_input
         self.state["transcript"] = _update_transcript(self.state, user_input, response_text)
         self.state["turn_count"] += 1
         self.state["node_turn_count"] += 1
@@ -238,8 +239,7 @@ class ConversationAgent:
                 self.state["node_turn_count"] = 0
                 
         elif current_node == "confirm_details":
-            affirmatives = ["haan", "yes", "theek", "sahi", "bilkul", "correct", "ha ", "ha,", "okay", "ok"]
-            if any(word in user_input.lower() for word in affirmatives):
+            if is_affirmative_input(user_input):
                 self.state["current_node"] = "farewell"
             else:
                 self.state["current_node"] = "collect_name"

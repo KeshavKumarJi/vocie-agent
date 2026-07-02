@@ -51,13 +51,34 @@ def get_llm_response(system_prompt: str, messages: list) -> str:
     return response.choices[0].message.content
 
 def transcribe_audio(audio_bytes: bytes, language: str = "hi") -> str:
-    """Transcribe audio using Groq Whisper."""
+    """Transcribe audio using Groq Whisper.
+
+    Users often code-switch (Hinglish) — mixing English words like "square feet",
+    "lakh", "crore", city names, etc. into otherwise Hindi speech. Forcing a rigid
+    language tag alone can cause Whisper to mis-transcribe or badly phoneticize
+    those mixed-in words. We pass a domain `prompt` to bias vocabulary/spelling
+    without hard-locking the output, so accented/code-mixed speech is captured
+    more faithfully.
+    """
     wav_bytes = _pcm_to_wav(audio_bytes)
     client = get_client()
     model = os.getenv("GROQ_WHISPER_MODEL", "whisper-large-v3")
+
+    # Domain-vocabulary hint: real-estate + Hinglish terms Whisper should expect,
+    # written in the mixed script users actually speak in. This nudges Whisper's
+    # spelling/word choices toward these known terms instead of guessing blindly,
+    # which helps with accented or code-switched speech.
+    domain_prompt = (
+        "नमस्ते, प्रिया, रॉयल प्रॉपर्टीज़, प्लॉट, जयपुर, गज, square feet, sqft, "
+        "acre, bigha, lakh, लाख, crore, करोड़, budget, बजट, location, एरिया"
+    )
+
     transcription = client.audio.transcriptions.create(
         file=("audio.wav", wav_bytes, "audio/wav"),
-        model=model, language=language, response_format="text"
+        model=model,
+        language=language,
+        prompt=domain_prompt,
+        response_format="text",
     )
     return str(transcription).strip()
 
@@ -66,7 +87,7 @@ async def stream_llm_response_async(system_prompt: str, messages: list):
     client = AsyncGroq(api_key=os.getenv("GROQ_API_KEY"))
     model = os.getenv("GROQ_LLM_MODEL", "llama-3.1-8b-instant")
     all_messages = [{"role": "system", "content": system_prompt}] + messages
-    
+
     try:
         stream = await client.chat.completions.create(
             model=model,
