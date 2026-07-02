@@ -32,12 +32,11 @@ async def handle_http(request):
 
 async def handle_ws(request):
     """Forward WebSocket connections to WebSocket server on port 8765."""
-    call_sid = request.match_info.get("call_sid", "")
-    target_ws_url = f"ws://localhost:8765/ws/audio/{call_sid}"
+    target_ws_url = f"ws://localhost:8765{request.path_qs}"
     
     ws_client = web.WebSocketResponse()
     await ws_client.prepare(request)
-    logger.info(f"WebSocket incoming connection for call {call_sid}, proxying to {target_ws_url}")
+    logger.info(f"WebSocket incoming connection, proxying to {target_ws_url}")
     
     async with aiohttp.ClientSession() as session:
         try:
@@ -67,11 +66,13 @@ async def handle_ws(request):
             logger.error(f"WebSocket proxy connection error: {e}")
             if not ws_client.closed:
                 await ws_client.close()
+    return ws_client
 
 def main():
     app = web.Application()
     # Route websocket audio streams to websocket_server.py (port 8765)
     app.router.add_get("/ws/audio/{call_sid}", handle_ws)
+    app.router.add_get("/ws/audio", handle_ws)
     # Route all other endpoints (Swagger, Webhooks) to run.py (port 5000)
     app.router.add_route("*", "/{tail:.*}", handle_http)
     

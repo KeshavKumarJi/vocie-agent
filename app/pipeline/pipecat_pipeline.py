@@ -11,28 +11,18 @@ import base64
 import asyncio
 import logging
 import websockets
+import struct
+import io
+import wave
+import miniaudio
 from app.agent.graph import ConversationAgent
-from app.services.groq_service import transcribe_audio
+from app.services.groq_service import transcribe_audio, ULAW_TABLE
 from app.services.lead_service import save_lead
 logger = logging.getLogger(__name__)
 
 # Minimum audio duration to bother running STT on (filters noise/cough blips)
-MIN_UTTERANCE_BYTES = 2400  # ~300ms at 8kHz 8-bit mulaw
+MIN_UTTERANCE_BYTES = 4800  # ~300ms at 8kHz 16-bit PCM
 TTS_CONNECT_TIMEOUT_SEC = 5.0
-
-# G.711 mu-law to 16-bit PCM absolute amplitude lookup table for VAD
-_ULAW_ABS_AMP = []
-for i in range(256):
-    mulaw = ~i & 0xFF
-    sign = mulaw & 0x80
-    exponent = (mulaw & 0x70) >> 4
-    data = mulaw & 0x0f
-    data |= 0x10
-    data <<= 1
-    data += 1
-    data <<= exponent + 2
-    data -= 0x84
-    _ULAW_ABS_AMP.append(abs(data))
 
 
 class RealEstateVoicePipeline:
@@ -67,7 +57,7 @@ class RealEstateVoicePipeline:
         # (e.g. agent.is_complete firing at the same time as an external hangup handler)
         self._end_call_lock = asyncio.Lock()
 
-        # Thread/Task-safe serialization of websocket sends to Twilio
+        # Thread/Task-safe serialization of websocket sends to Exotel
         self._websocket_send_lock = asyncio.Lock()
 
         logger.info(
@@ -75,15 +65,15 @@ class RealEstateVoicePipeline:
             call_sid, self.stream_sid, self.vad_threshold
         )
 
-    async def _send_to_twilio(self, payload: dict):
-        """Thread-safe / Task-safe serialization of websocket sends to Twilio."""
+    async def _send_to_exotel(self, payload: dict):
+        """Thread-safe / Task-safe serialization of websocket sends to Exotel."""
         if not self.websocket:
             return
         async with self._websocket_send_lock:
             try:
                 await self.websocket.send(json.dumps(payload))
             except Exception as e:
-                logger.error("Failed to send to Twilio websocket: %s", e)
+                logger.error("Failed to send to Exotel websocket: %s", e)
 
     async def start(self):
         """Start pipeline — send opening greeting."""
@@ -96,12 +86,10 @@ class RealEstateVoicePipeline:
 
     async def handle_audio_chunk(self, audio_bytes: bytes):
         """
-        Called for each audio chunk from Twilio Media Stream.
+        Called for each audio chunk from Exotel Media Stream.
         Accumulate audio, detect end-of-speech via VAD, then transcribe.
         """
         # Discard user audio and reset VAD state while the AI is speaking/processing.
-        # This completely disables barge-in and prevents background noise/static
-        # from interrupting the AI greeting or responses.
         if self.current_turn_task and not self.current_turn_task.done():
             self.audio_buffer = bytearray()
             self._reset_vad_state()
@@ -109,14 +97,16 @@ class RealEstateVoicePipeline:
 
         self.audio_buffer.extend(audio_bytes)
 
-        # Energy-based VAD (Voice Activity Detection)
-        if len(audio_bytes) > 0:
-            total_amp = sum(_ULAW_ABS_AMP[b] for b in audio_bytes)
-            mean_amp = total_amp / len(audio_bytes)
+        # Energy-based VAD (Voice Activity Detection) for raw 16-bit PCM little-endian
+        num_samples = len(audio_bytes) // 2
+        if num_samples > 0:
+            samples = struct.unpack(f"<{num_samples}h", audio_bytes[:num_samples * 2])
+            total_amp = sum(abs(s) for s in samples)
+            mean_amp = total_amp / num_samples
         else:
             mean_amp = 0
 
-        chunk_duration = len(audio_bytes) / 8000.0  # seconds
+        chunk_duration = num_samples / 8000.0  # seconds at 8kHz
         is_active_frame = mean_amp >= self.vad_threshold
 
         if is_active_frame:
@@ -141,8 +131,8 @@ class RealEstateVoicePipeline:
                 self.current_turn_task = None
 
                 if self.websocket:
-                    clear_msg = {"event": "clear", "streamSid": self.stream_sid}
-                    asyncio.create_task(self._send_to_twilio(clear_msg))
+                    clear_msg = {"event": "clear", "stream_sid": self.stream_sid}
+                    asyncio.create_task(self._send_to_exotel(clear_msg))
 
                 # Clear buffer so we only capture new speech starting from the interruption point
                 self.audio_buffer = bytearray()
@@ -150,7 +140,8 @@ class RealEstateVoicePipeline:
                 # If there's no barge-in, trim the leading silence/static accumulated
                 # while waiting for the user to speak. Keep only the speech onset
                 # (last 16 frames of audio, approx 320ms) to preserve the start of the word.
-                onset_bytes = max(16, self.min_speech_frames * 2) * 160
+                # 320 bytes = 160 samples (20ms) at 16-bit PCM
+                onset_bytes = max(16, self.min_speech_frames * 2) * 320
                 if len(self.audio_buffer) > onset_bytes:
                     self.audio_buffer = self.audio_buffer[-onset_bytes:]
 
@@ -162,7 +153,8 @@ class RealEstateVoicePipeline:
             self._trigger_response(audio_to_process)
 
         # Hard limit: trigger if buffer exceeds 4.5 seconds of audio to prevent lag
-        elif len(self.audio_buffer) >= 36000:
+        # 4.5 seconds of 16-bit PCM = 72000 bytes
+        elif len(self.audio_buffer) >= 72000:
             if self.speech_detected:
                 logger.info("VAD: Hard limit reached (4.5s buffer of speech). Triggering response.")
                 self._reset_vad_state()
@@ -321,12 +313,15 @@ class RealEstateVoicePipeline:
                                 if data.get("type") == "audio":
                                     audio_b64 = data.get("data", {}).get("audio", "")
                                     if audio_b64 and self.websocket:
+                                        mulaw_bytes = base64.b64decode(audio_b64)
+                                        pcm_bytes = struct.pack(f'<{len(mulaw_bytes)}h', *[ULAW_TABLE[b] for b in mulaw_bytes])
+                                        pcm_b64 = base64.b64encode(pcm_bytes).decode()
                                         payload = {
                                             "event": "media",
-                                            "streamSid": self.stream_sid,
-                                            "media": {"payload": audio_b64},
+                                            "stream_sid": self.stream_sid,
+                                            "media": {"payload": pcm_b64},
                                         }
-                                        await self._send_to_twilio(payload)
+                                        await self._send_to_exotel(payload)
                                 elif data.get("type") == "flush":
                                     logger.info("Received flush event from Sarvam TTS.")
                                     break
@@ -356,88 +351,114 @@ class RealEstateVoicePipeline:
     async def _synthesize_and_send(self, text: str):
         """
         Synthesize Hindi TTS and send audio back via WebSocket.
-        Supports both Sarvam AI (preferred for Indian languages) and ElevenLabs.
+        Supports Sarvam AI, ElevenLabs, and Edge-TTS (free fallback).
         """
         try:
+            tts_provider = os.getenv("TTS_PROVIDER", "edge-tts").lower()
             sarvam_api_key = os.getenv("SARVAM_API_KEY")
-            if sarvam_api_key:
-                import httpx
-                url = "https://api.sarvam.ai/text-to-speech"
-                headers = {
-                    "api-subscription-key": sarvam_api_key,
-                    "Content-Type": "application/json"
-                }
-                payload = {
-                    "text": text,
-                    "target_language_code": "hi-IN",
-                    "speaker": os.getenv("SARVAM_SPEAKER", "priya"),
-                    "model": "bulbul:v3",
-                    "speech_sample_rate": 8000,
-                    "output_audio_codec": "mulaw"
-                }
+            elevenlabs_api_key = os.getenv("ELEVENLABS_API_KEY")
 
-                logger.info("Calling Sarvam AI TTS: URL=%s | Speaker=%s | Text=%s", url, payload["speaker"], text)
+            pcm_bytes = None
 
+            # 1. Try Sarvam AI TTS
+            if tts_provider == "sarvam" and sarvam_api_key:
                 try:
+                    import httpx
+                    url = "https://api.sarvam.ai/text-to-speech"
+                    headers = {
+                        "api-subscription-key": sarvam_api_key,
+                        "Content-Type": "application/json"
+                    }
+                    payload = {
+                        "text": text,
+                        "target_language_code": "hi-IN",
+                        "speaker": os.getenv("SARVAM_SPEAKER", "priya"),
+                        "model": "bulbul:v3",
+                        "speech_sample_rate": 8000,
+                        "output_audio_codec": "wav"
+                    }
+
+                    logger.info("Calling Sarvam AI TTS: URL=%s | Speaker=%s | Text=%s", url, payload["speaker"], text)
                     loop = asyncio.get_running_loop()
                     resp = await loop.run_in_executor(
                         None,
                         lambda: httpx.post(url, headers=headers, json=payload, timeout=10.0)
                     )
-
-                    if resp.status_code != 200:
-                        logger.error(
-                            "Sarvam AI API Error: Status Code = %d | Response Headers = %s | Response Body = %s",
-                            resp.status_code, dict(resp.headers), resp.text
-                        )
                     resp.raise_for_status()
                     data = resp.json()
-                except Exception as api_err:
-                    logger.exception("Sarvam AI TTS call failed: %s", api_err)
-                    raise
+                    wav_b64 = data["audios"][0]
+                    wav_bytes = base64.b64decode(wav_b64)
+                    with wave.open(io.BytesIO(wav_bytes), 'rb') as wav_file:
+                        pcm_bytes = wav_file.readframes(wav_file.getnframes())
+                    logger.info("Sarvam AI TTS completed successfully.")
+                except Exception as sarvam_err:
+                    logger.error("Sarvam AI TTS failed: %s. Falling back to edge-tts.", sarvam_err)
+                    tts_provider = "edge-tts"
 
-                audio_base64 = data["audios"][0]
+            # 2. Try ElevenLabs TTS
+            if tts_provider == "elevenlabs" and elevenlabs_api_key:
+                try:
+                    from elevenlabs.client import ElevenLabs
+                    from elevenlabs import VoiceSettings
 
-                logger.info(
-                    "Sarvam AI TTS completed. Audio base64 length: %d chars. Sending to Twilio streamSid: %s",
-                    len(audio_base64), self.stream_sid
-                )
+                    client = ElevenLabs(api_key=elevenlabs_api_key)
+                    voice_id = os.getenv("ELEVENLABS_VOICE_ID", "21m00Tcm4TlvDq8ikWAM")
+                    
+                    logger.info("Calling ElevenLabs TTS: VoiceID=%s | Text=%s", voice_id, text)
+                    audio_generator = client.text_to_speech.convert(
+                        text=text,
+                        voice_id=voice_id,
+                        model_id="eleven_multilingual_v2",  # Supports Hindi
+                        voice_settings=VoiceSettings(stability=0.5, similarity_boost=0.8),
+                    )
+                    audio_bytes = b"".join(audio_generator)
+                    decoded = miniaudio.decode(
+                        audio_bytes,
+                        output_format=miniaudio.SampleFormat.SIGNED16,
+                        nchannels=1,
+                        sample_rate=8000
+                    )
+                    pcm_bytes = decoded.samples.tobytes()
+                    logger.info("ElevenLabs TTS completed successfully.")
+                except Exception as eleven_err:
+                    logger.error("ElevenLabs TTS failed: %s. Falling back to edge-tts.", eleven_err)
+                    tts_provider = "edge-tts"
 
-                if self.websocket:
-                    payload = {
-                        "event": "media",
-                        "streamSid": self.stream_sid,
-                        "media": {"payload": audio_base64},
-                    }
-                    await self._send_to_twilio(payload)
-            else:
-                from elevenlabs.client import ElevenLabs
-                from elevenlabs import VoiceSettings
+            # 3. Use Edge-TTS (default or fallback)
+            if pcm_bytes is None or tts_provider == "edge-tts":
+                try:
+                    import edge_tts
+                    tts_voice = os.getenv("TTS_VOICE", "hi-IN-SwaraNeural")
+                    logger.info("Calling Edge-TTS: Voice=%s | Text=%s", tts_voice, text)
+                    communicate = edge_tts.Communicate(text, tts_voice)
+                    mp3_data = b""
+                    async for chunk in communicate.stream():
+                        if chunk["type"] == "audio":
+                            mp3_data += chunk["data"]
+                    
+                    if mp3_data:
+                        decoded = miniaudio.decode(
+                            mp3_data,
+                            output_format=miniaudio.SampleFormat.SIGNED16,
+                            nchannels=1,
+                            sample_rate=8000
+                        )
+                        pcm_bytes = decoded.samples.tobytes()
+                        logger.info("Edge-TTS completed successfully.")
+                    else:
+                        logger.error("Edge-TTS returned empty audio.")
+                except Exception as edge_err:
+                    logger.error("Edge-TTS failed: %s", edge_err)
 
-                client = ElevenLabs(api_key=os.getenv("ELEVENLABS_API_KEY"))
-                voice_id = os.getenv("ELEVENLABS_VOICE_ID", "21m00Tcm4TlvDq8ikWAM")
-
-                audio_generator = client.text_to_speech.convert(
-                    text=text,
-                    voice_id=voice_id,
-                    model_id="eleven_multilingual_v2",  # Supports Hindi
-                    voice_settings=VoiceSettings(stability=0.5, similarity_boost=0.8),
-                )
-
-                audio_bytes = b"".join(audio_generator)
-
-                logger.info(
-                    "ElevenLabs TTS completed. Audio length: %d bytes. Sending to Twilio streamSid: %s",
-                    len(audio_bytes), self.stream_sid
-                )
-
-                if self.websocket:
-                    payload = {
-                        "event": "media",
-                        "streamSid": self.stream_sid,
-                        "media": {"payload": base64.b64encode(audio_bytes).decode()},
-                    }
-                    await self._send_to_twilio(payload)
+            # Send PCM bytes if we have them
+            if pcm_bytes and self.websocket:
+                audio_base64 = base64.b64encode(pcm_bytes).decode()
+                payload = {
+                    "event": "media",
+                    "stream_sid": self.stream_sid,
+                    "media": {"payload": audio_base64},
+                }
+                await self._send_to_exotel(payload)
 
         except Exception as e:
             logger.exception("TTS error: %s", e)

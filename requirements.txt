@@ -14,8 +14,9 @@ langchain-core>=0.3.0
 # Groq (LLM + Whisper ASR)
 groq>=0.9.0
 
-# Twilio
-twilio>=9.0.0
+# Miniaudio for Exotel audio decoding
+miniaudio>=1.59
+edge-tts>=6.1.12
 
 # Database
 sqlalchemy>=2.0.0

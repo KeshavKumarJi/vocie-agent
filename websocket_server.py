@@ -1,8 +1,8 @@
 """
-WebSocket server for Twilio Media Stream audio.
+WebSocket server for Exotel Media Stream audio.
 Run alongside Flask: python websocket_server.py
 
-Handles real-time audio from Twilio → Pipecat pipeline.
+Handles real-time audio from Exotel → Pipecat pipeline.
 """
 import os
 from dotenv import load_dotenv
@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import base64
+from urllib.parse import urlparse, parse_qs
 from websockets.server import serve
 from app.pipeline.pipecat_pipeline import RealEstateVoicePipeline
 from app.models.database import init_db
@@ -25,14 +26,22 @@ _sessions: dict = {}
 
 async def handle_connection(websocket, path: str):
     """
-    Handle a Twilio Media Stream WebSocket connection.
-    Path format: /ws/audio/{call_sid}
+    Handle an Exotel Media Stream WebSocket connection.
+    Path format can be: /ws/audio/{call_sid}?from={phone_number} or /ws/audio?from={phone_number}
     """
-    call_sid = path.split("/")[-1] if "/" in path else "unknown"
-    phone_number = "unknown"
+    parsed_url = urlparse(path)
+    path_part = parsed_url.path
+    
+    call_sid = path_part.split("/")[-1] if "/" in path_part else "unknown"
+    if call_sid == "audio":  # If the path was exactly /ws/audio
+        call_sid = "unknown"
+
+    # Extract phone number from query parameters
+    query_params = parse_qs(parsed_url.query)
+    phone_number = query_params.get("from", [None])[0] or "unknown"
     pipeline = None
 
-    logger.info("WebSocket connected: %s", call_sid)
+    logger.info("WebSocket connected: call_sid=%s | phone_number=%s", call_sid, phone_number)
 
     try:
         async for message in websocket:
@@ -41,13 +50,15 @@ async def handle_connection(websocket, path: str):
 
             if event == "start":
                 stream_data = data.get("start", {})
-                call_sid = stream_data.get("callSid", call_sid)
-                stream_sid = data.get("streamSid") or stream_data.get("streamSid")
+                call_sid = stream_data.get("call_sid") or stream_data.get("callSid") or call_sid
+                stream_sid = data.get("stream_sid") or data.get("streamSid") or stream_data.get("stream_sid") or stream_data.get("streamSid") or call_sid
+                
+                # Check for custom params
                 custom = stream_data.get("customParameters", {})
-                phone_number = custom.get("from", phone_number)
+                phone_number = custom.get("from") or custom.get("From") or phone_number
                 
                 logger.info(
-                    "Received Twilio 'start' event: streamSid=%s | callSid=%s | phone=%s | full_data=%s",
+                    "Received Exotel 'start' event: stream_sid=%s | call_sid=%s | phone=%s | full_data=%s",
                     stream_sid, call_sid, phone_number, json.dumps(data)
                 )
 
@@ -56,15 +67,14 @@ async def handle_connection(websocket, path: str):
                 await pipeline.start()
 
             elif event == "media" and pipeline:
-                # Audio chunk from caller
+                # Audio chunk from caller (raw 16-bit PCM in Exotel)
                 payload = data.get("media", {}).get("payload", "")
                 if payload:
                     audio_bytes = base64.b64decode(payload)
-                    # logger.info("Received audio chunk: %d bytes", len(audio_bytes))
                     await pipeline.handle_audio_chunk(audio_bytes)
 
             elif event == "stop":
-                logger.info("Received Twilio 'stop' event for callSid=%s | data=%s", call_sid, json.dumps(data))
+                logger.info("Received Exotel 'stop' event for call_sid=%s | data=%s", call_sid, json.dumps(data))
                 if pipeline:
                     await pipeline.end_call()
                 break

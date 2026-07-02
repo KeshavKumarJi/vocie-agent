@@ -8,10 +8,13 @@ class Settings(BaseSettings):
     groq_llm_model: str = "llama-3.3-70b-versatile"
     groq_whisper_model: str = "whisper-large-v3"
 
-    # Twilio
-    twilio_account_sid: str
-    twilio_auth_token: str
-    twilio_phone_number: str
+    # Exotel
+    exotel_account_sid: str
+    exotel_api_key: str
+    exotel_api_token: str
+    exotel_subdomain: str = "api.exotel.com"
+    exotel_caller_id: str
+    outbound_to_number: str
 
     # ElevenLabs
     elevenlabs_api_key: str

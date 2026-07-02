@@ -9,7 +9,7 @@ from flask import Flask
 from flasgger import Swagger
 
 from app.models.database import init_db
-from app.routes.twilio_routes import twilio_bp
+from app.routes.exotel_routes import exotel_bp
 from app.routes.lead_routes import lead_bp
 from app.routes.health_routes import health_bp
 
@@ -46,7 +46,7 @@ SWAGGER_TEMPLATE = {
     "basePath": "/",
     "schemes": ["https", "http"],
     "tags": [
-        {"name": "Twilio", "description": "Twilio webhooks and media stream"},
+        {"name": "Exotel", "description": "Exotel webhooks and media stream"},
         {"name": "Leads", "description": "Lead management and retrieval"},
         {"name": "Health", "description": "System health and status"},
     ],
@@ -69,7 +69,7 @@ def create_app() -> Flask:
     init_db()
 
     # Blueprints
-    app.register_blueprint(twilio_bp, url_prefix="/twilio")
+    app.register_blueprint(exotel_bp, url_prefix="/exotel")
     app.register_blueprint(lead_bp, url_prefix="/leads")
     app.register_blueprint(health_bp)
 

@@ -5,8 +5,8 @@ from groq import Groq, AsyncGroq
 logger = logging.getLogger(__name__)
 _client = None
 
-# G.711 mu-law decoding table
-_ULAW_TABLE = []
+# G.711 mu-law decoding table (exported for TTS decoding)
+ULAW_TABLE = []
 for i in range(256):
     mulaw = ~i & 0xFF
     sign = mulaw & 0x80
@@ -18,15 +18,14 @@ for i in range(256):
     data <<= exponent + 2
     data -= 0x84
     val = data if sign == 0 else -data
-    _ULAW_TABLE.append(val)
+    ULAW_TABLE.append(val)
 
-def _mulaw_to_wav(mulaw_bytes: bytes) -> bytes:
-    """Convert raw 8kHz mu-law bytes to standard 16-bit PCM WAV bytes."""
-    pcm_bytes = struct.pack(f'<{len(mulaw_bytes)}h', *[_ULAW_TABLE[b] for b in mulaw_bytes])
+def _pcm_to_wav(pcm_bytes: bytes) -> bytes:
+    """Convert raw 16-bit PCM bytes to standard 16-bit PCM WAV bytes."""
     wav_io = io.BytesIO()
     with wave.open(wav_io, 'wb') as wav_file:
         wav_file.setnchannels(1)
-        wav_file.setsampwidth(2) # 16-bit
+        wav_file.setsampwidth(2) # 16-bit (2 bytes)
         wav_file.setframerate(8000)
         wav_file.writeframes(pcm_bytes)
     return wav_io.getvalue()
@@ -53,7 +52,7 @@ def get_llm_response(system_prompt: str, messages: list) -> str:
 
 def transcribe_audio(audio_bytes: bytes, language: str = "hi") -> str:
     """Transcribe audio using Groq Whisper."""
-    wav_bytes = _mulaw_to_wav(audio_bytes)
+    wav_bytes = _pcm_to_wav(audio_bytes)
     client = get_client()
     model = os.getenv("GROQ_WHISPER_MODEL", "whisper-large-v3")
     transcription = client.audio.transcriptions.create(
