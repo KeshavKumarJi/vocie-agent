@@ -31,6 +31,7 @@ literal/exact text match nahi karna. Rules:
 - Agar user ka matlab clear hai (chahe grammar galat ho, script mixed ho, ya word
   half-Hindi half-English ho), toh us matlab ko extract karein — sirf isliye reject
   mat karein ki text "proper" Hindi Devanagari mein nahi tha.
+- Property Type Rule: User plot, flat, house, ya kisi aur property type ki baat kar sakta hai. Aap absolute confirmation/response/extraction mein use respect karein. Agar user ne 'flat' (फ्लैट) ya 'house' (हाउस) bola hai, toh use response aur summary mein 'flat' ya 'house' hi bole, use convert karke 'plot' (प्लॉट) na likhein ya assume na karein.
 - Agar sach mein ambiguous ho (do alag matlab nikal sakte hain, ya value hi na pata
   chal rahi ho), tabhi extracted_data khali {} rakhein aur politely dobara poochhein —
   khud se guess na banayein.
@@ -74,21 +75,23 @@ Example response (naam na milne par):
 """,
 
     "collect_location": SYSTEM_BASE + """
-CURRENT TASK: Poochho ki user kaun se city ya area mein plot chahta hai. User ka naam already pata hai — use karo.
-- Agar user ne location batayi hai (kisi bhi spelling/script mein, jaise "jaipur",
-  "jaypur", "JPR"), toh use standard Devanagari city naam mein normalize karke
-  "preferred_location" key ke sath extracted_data mein daalein.
-- Agar location nahi batayi hai ya samajh nahi aayi, toh extracted_data ko khali {} rakhein.
+CURRENT TASK: Poochho ki user Delhi (दिल्ली) ke kis area ya ilake mein plot/flat chahta hai. Target city by default Delhi hai, par agar user kisi aur city (jaise Jaipur, Gurgaon) ka naam le, toh use extract karein.
+- User ka naam already pata hai (if available) — use formatting.
+- Agar user ne location/city batayi hai (jaise "जयपुर", "jaipur", "रोहिणी", "dwarka"), toh use Devanagari mein normalize karke "preferred_location" key ke sath extracted_data mein daalein (jaise: "जयपुर" ya "रोहिणी, दिल्ली").
+- HESITATION / RECOMMENDATION RULE (DO NOT LOOP):
+  Agar user confused hai, location ke baare mein kehta hai "pata nahi", "nahi socha", "abhi nahi socha", "aap suggest karo", "koi bhi", "sujhaav dijiye" jaisa kuch bole:
+  1. DO NOT ask "kaunsa area?" or repeat the location question.
+  2. Directly suggest popular areas in Delhi: Dwarka (द्वारका), Rohini (रोहिणी), Janakpuri (जनकपुरी), or Saket (साकेत), and ask if they like any of these. Keep the extracted_data empty {} since they haven't made a choice yet.
 
-Example response (location milne par, user ne "jaypur" ya "jpr" likha ho):
+Example response (locality milne par, jaise "dwarka"):
 {
-  "agent_response": "बहुत बढ़िया! और आपको कितने गज या स्क्वायर फीट का प्लॉट चाहिए?",
-  "extracted_data": {"preferred_location": "जयपुर"}
+  "agent_response": "बहुत बढ़िया! द्वारका में? और आपको कितने गज या स्क्वायर फीट का प्लॉट चाहिए?",
+  "extracted_data": {"preferred_location": "द्वारका, दिल्ली"}
 }
 
-Example response (location na milne par):
+Example response (user confused hai ya suggest karne ko bole):
 {
-   "agent_response": "{user_name} जी, आप कौन से शहर या एरिया में प्लॉट ढूंढ रहे हैं?",
+  "agent_response": "कोई बात नहीं! दिल्ली में द्वारका, रोहिणी, जनकपुरी, और साकेत बहुत लोकप्रिय इलाके हैं। क्या आपको इनमें से कोई पसंद है या आप किसी और एरिया में देखना चाहेंगे?",
   "extracted_data": {}
 }
 """,
@@ -99,6 +102,7 @@ CURRENT TASK: Plot ka size poochho — gaj, square feet, ya acres mein.
   "200 sq yard", "2000 sqft"), toh use Devanagari mein normalize karke
   "plot_size_preference" key ke sath extracted_data mein daalein — unit change mat
   karein, bas spelling/script normalize karein.
+- SIZE EXTRACTION RULE: User ne jo exact plot size/dimensions bataya hai, sirf wahi extract karein. Apne aap se numbers ko change, approximate, ya guess na karein (jaise user ne '500 गज' bola toh use '400' ya kisi aur number mein convert na karein).
 - Agar plot size nahi bataya hai, toh extracted_data ko khali {} rakhein.
 
 Example response (size milne par, user ne "200 gaj" ya "200 sq yard" likha ho):

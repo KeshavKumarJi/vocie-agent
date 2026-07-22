@@ -11,8 +11,10 @@ async def handle_http(request):
     target_url = f"http://localhost:5000{request.path_qs}"
     data = await request.read()
     
-    # Filter headers to prevent proxy issues
+    # Filter headers to prevent proxy issues while preserving the original host
     headers = {k: v for k, v in request.headers.items() if k.lower() not in ("host", "content-length")}
+    if "host" in request.headers:
+        headers["X-Forwarded-Host"] = request.headers["host"]
     
     async with aiohttp.ClientSession() as session:
         try:
@@ -61,7 +63,11 @@ async def handle_ws(request):
                             await ws_client.close()
                             break
 
-                await asyncio.gather(client_to_server(), server_to_client())
+                task1 = asyncio.create_task(client_to_server())
+                task2 = asyncio.create_task(server_to_client())
+                done, pending = await asyncio.wait([task1, task2], return_when=asyncio.FIRST_COMPLETED)
+                for p in pending:
+                    p.cancel()
         except Exception as e:
             logger.error(f"WebSocket proxy connection error: {e}")
             if not ws_client.closed:

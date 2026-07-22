@@ -73,5 +73,14 @@ def create_app() -> Flask:
     app.register_blueprint(lead_bp, url_prefix="/leads")
     app.register_blueprint(health_bp)
 
+    # Route aliases for Exotel so both /inbound and /exotel/inbound work seamlessly
+    @app.route("/inbound", methods=["GET", "POST"])
+    def inbound_alias():
+        return exotel_bp.dispatch_request() if hasattr(exotel_bp, "dispatch_request") else app.view_functions["exotel.inbound_call"]()
+
+    @app.route("/status", methods=["POST"])
+    def status_alias():
+        return app.view_functions["exotel.call_status"]()
+
     app.logger.info("✅ Real Estate Voice Agent started successfully")
     return app

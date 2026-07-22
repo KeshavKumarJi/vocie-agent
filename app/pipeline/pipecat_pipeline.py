@@ -23,6 +23,8 @@ logger = logging.getLogger(__name__)
 # Minimum audio duration to bother running STT on (filters noise/cough blips)
 MIN_UTTERANCE_BYTES = 4800  # ~300ms at 8kHz 16-bit PCM
 TTS_CONNECT_TIMEOUT_SEC = 5.0
+FRAME_SIZE = 640
+
 
 
 class RealEstateVoicePipeline:
@@ -76,6 +78,24 @@ class RealEstateVoicePipeline:
             except Exception as e:
                 logger.error("Failed to send to Exotel websocket: %s", e)
 
+    async def _send_pcm_chunked(self, pcm_bytes: bytes):
+        """Chunk raw PCM bytes into FRAME_SIZE chunks and send to Exotel."""
+        if not self.websocket or not self._running:
+            return
+
+        for i in range(0, len(pcm_bytes), FRAME_SIZE):
+            chunk = pcm_bytes[i:i + FRAME_SIZE]
+            if not chunk:
+                continue
+            payload = {
+                "event": "media",
+                "stream_sid": self.stream_sid,
+                "media": {
+                    "payload": base64.b64encode(chunk).decode()
+                }
+            }
+            await self._send_to_exotel(payload)
+
     async def start(self):
         """Start pipeline — send opening greeting."""
         self.call_start_time = time.time()
@@ -90,14 +110,6 @@ class RealEstateVoicePipeline:
         Called for each audio chunk from Exotel Media Stream.
         Accumulate audio, detect end-of-speech via VAD, then transcribe.
         """
-        # Discard user audio and reset VAD state while the AI is speaking/processing.
-        if self.current_turn_task and not self.current_turn_task.done():
-            self.audio_buffer = bytearray()
-            self._reset_vad_state()
-            return
-
-        self.audio_buffer.extend(audio_bytes)
-
         # Energy-based VAD (Voice Activity Detection) for raw 16-bit PCM little-endian
         num_samples = len(audio_bytes) // 2
         if num_samples > 0:
@@ -106,6 +118,15 @@ class RealEstateVoicePipeline:
             mean_amp = total_amp / num_samples
         else:
             mean_amp = 0
+
+        # Periodic VAD debug log (every 50 frames ~ 1 second) to diagnose audio volume
+        if not hasattr(self, "_vad_log_counter"):
+            self._vad_log_counter = 0
+        self._vad_log_counter += 1
+        if self._vad_log_counter % 50 == 0:
+            logger.info("VAD Debug: mean_amp=%f | threshold=%d | active_frames=%d | turn_running=%s", 
+                        mean_amp, self.vad_threshold, self.active_frames,
+                        str(self.current_turn_task and not self.current_turn_task.done()))
 
         chunk_duration = num_samples / 8000.0  # seconds at 8kHz
         is_active_frame = mean_amp >= self.vad_threshold
@@ -119,6 +140,8 @@ class RealEstateVoicePipeline:
             if self.speech_detected:
                 self.silence_seconds += chunk_duration
 
+        ai_is_speaking = self.current_turn_task and not self.current_turn_task.done()
+
         # Transition to speech_detected = True after enough active frames (speech debounce)
         if not self.speech_detected and self.active_frames >= self.min_speech_frames:
             logger.info("VAD: User speech started (energy: %f, active frames: %d)", mean_amp, self.active_frames)
@@ -126,10 +149,11 @@ class RealEstateVoicePipeline:
             self.silence_seconds = 0.0
 
             # Interruption checking (Barge-in / Interruption Support)
-            if self.current_turn_task and not self.current_turn_task.done():
+            if ai_is_speaking:
                 logger.info("VAD: Barge-in confirmed! Interrupting current AI speech...")
                 self.current_turn_task.cancel()
                 self.current_turn_task = None
+                ai_is_speaking = False
 
                 if self.websocket:
                     clear_msg = {"event": "clear", "stream_sid": self.stream_sid}
@@ -145,6 +169,15 @@ class RealEstateVoicePipeline:
                 onset_bytes = max(16, self.min_speech_frames * 2) * 320
                 if len(self.audio_buffer) > onset_bytes:
                     self.audio_buffer = self.audio_buffer[-onset_bytes:]
+
+        # If AI is speaking/processing and we haven't triggered a barge-in,
+        # discard the audio to prevent buffer accumulation of static/comfort noise.
+        if ai_is_speaking:
+            self.audio_buffer = bytearray()
+            self._reset_vad_state()
+            return
+
+        self.audio_buffer.extend(audio_bytes)
 
         # Trigger response if user finished speaking
         if self.speech_detected and self.silence_seconds >= self.vad_silence_timeout:
@@ -320,13 +353,7 @@ class RealEstateVoicePipeline:
                                     if audio_b64 and self.websocket:
                                         mulaw_bytes = base64.b64decode(audio_b64)
                                         pcm_bytes = struct.pack(f'<{len(mulaw_bytes)}h', *[ULAW_TABLE[b] for b in mulaw_bytes])
-                                        pcm_b64 = base64.b64encode(pcm_bytes).decode()
-                                        payload = {
-                                            "event": "media",
-                                            "stream_sid": self.stream_sid,
-                                            "media": {"payload": pcm_b64},
-                                        }
-                                        await self._send_to_exotel(payload)
+                                        await self._send_pcm_chunked(pcm_bytes)
                                 elif data.get("type") == "flush":
                                     logger.info("Received flush event from Sarvam TTS.")
                                     break
@@ -599,14 +626,8 @@ class RealEstateVoicePipeline:
                     logger.error("Edge-TTS failed: %s", edge_err)
 
             # Send PCM bytes if we have them
-            if pcm_bytes and self.websocket:
-                audio_base64 = base64.b64encode(pcm_bytes).decode()
-                payload = {
-                    "event": "media",
-                    "stream_sid": self.stream_sid,
-                    "media": {"payload": audio_base64},
-                }
-                await self._send_to_exotel(payload)
+            if pcm_bytes:
+                await self._send_pcm_chunked(pcm_bytes)
 
         except Exception as e:
             logger.exception("TTS error: %s", e)

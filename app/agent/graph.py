@@ -132,7 +132,10 @@ class ConversationAgent:
         current_node = self.state["current_node"]
         from app.agent.prompts import PROMPTS
         from app.agent.nodes import build_state_context
-        system_prompt = PROMPTS.get(current_node, PROMPTS["fallback"]) + build_state_context(self.state)
+        base_prompt = PROMPTS.get(current_node, PROMPTS["fallback"])
+        user_name = self.state.get("customer_name") or ""
+        base_prompt = base_prompt.replace("{user_name}", user_name)
+        system_prompt = base_prompt + build_state_context(self.state)
         
         # Append user message
         if user_input:

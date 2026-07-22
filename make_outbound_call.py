@@ -45,8 +45,14 @@ def trigger_outbound_call(to_number: str = None):
     if not stream_url:
         if default_stream_url:
             print(f"Detected default Stream URL: {default_stream_url}")
-            choice = input("Press [Enter] to use default, or type a custom stream URL: ").strip()
-            stream_url = choice if choice else default_stream_url
+            if not sys.stdin.isatty():
+                stream_url = default_stream_url
+            else:
+                try:
+                    choice = input("Press [Enter] to use default, or type a custom stream URL: ").strip()
+                    stream_url = choice if choice else default_stream_url
+                except EOFError:
+                    stream_url = default_stream_url
         else:
             stream_url = input("Enter secure WebSocket Stream URL (e.g. wss://xxxx.ngrok-free.app/ws/audio?from=+91xxx): ").strip()
             if not stream_url:

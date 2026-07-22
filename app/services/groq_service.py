@@ -20,6 +20,43 @@ for i in range(256):
     val = data if sign == 0 else -data
     ULAW_TABLE.append(val)
 
+def _build_ulaw_encoder_table():
+    table = bytearray(65536)
+    BIAS = 0x84
+    CLIP = 32635
+    for i in range(65536):
+        sample = i - 65536 if i >= 32768 else i
+        sign = (sample >> 8) & 0x80
+        if sign != 0:
+            sample = -sample
+        if sample > CLIP:
+            sample = CLIP
+        sample += BIAS
+        exponent = 7
+        exp_mask = 0x4000
+        while (sample & exp_mask) == 0 and exponent > 0:
+            exponent -= 1
+            exp_mask >>= 1
+        mantissa = (sample >> (exponent + 3)) & 0x0F
+        table[i] = ~(sign | (exponent << 4) | mantissa) & 0xFF
+    return bytes(table)
+
+PCM_TO_ULAW_TABLE = _build_ulaw_encoder_table()
+
+def pcm_to_ulaw(pcm_bytes: bytes) -> bytes:
+    """Convert 16-bit PCM mono bytes to 8-bit G.711 mu-law bytes."""
+    num_samples = len(pcm_bytes) // 2
+    if num_samples == 0:
+        return b""
+    samples = struct.unpack(f"<{num_samples}h", pcm_bytes[:num_samples * 2])
+    return bytes(PCM_TO_ULAW_TABLE[s & 0xFFFF] for s in samples)
+
+def ulaw_to_pcm(mulaw_bytes: bytes) -> bytes:
+    """Convert 8-bit G.711 mu-law bytes to 16-bit PCM mono bytes."""
+    if not mulaw_bytes:
+        return b""
+    return struct.pack(f"<{len(mulaw_bytes)}h", *[ULAW_TABLE[b] for b in mulaw_bytes])
+
 def _pcm_to_wav(pcm_bytes: bytes) -> bytes:
     """Convert raw 16-bit PCM bytes to standard 16-bit PCM WAV bytes."""
     wav_io = io.BytesIO()
@@ -50,28 +87,56 @@ def get_llm_response(system_prompt: str, messages: list) -> str:
     )
     return response.choices[0].message.content
 
-def transcribe_audio(audio_bytes: bytes, language: str = "hi") -> str:
-    """Transcribe audio using Groq Whisper.
+def _looks_like_hallucination(text: str) -> bool:
+    """Detect if transcription text contains common Whisper static/silence hallucinations."""
+    if not text:
+        return False
 
-    Users often code-switch (Hinglish) — mixing English words like "square feet",
-    "lakh", "crore", city names, etc. into otherwise Hindi speech. Forcing a rigid
-    language tag alone can cause Whisper to mis-transcribe or badly phoneticize
-    those mixed-in words. We pass a domain `prompt` to bias vocabulary/spelling
-    without hard-locking the output, so accented/code-mixed speech is captured
-    more faithfully.
-    """
+    clean = text.strip().lower()
+
+    # Common Whisper hallucination loops (static or silence)
+    hallucination_phrases = [
+        "रॉयल प्रॉपर्टीज़",
+        "रॉयल प्रॉपर्टीज",
+        "नमस्ते",
+        "प्रिया",
+        "धन्यवाद"
+    ]
+
+    for phrase in hallucination_phrases:
+        # If the phrase is repeated continuously (e.g. "रॉयल प्रॉपर्टीज़ रॉयल प्रॉपर्टीज़")
+        double_phrase = f"{phrase} {phrase}"
+        if double_phrase.lower() in clean or clean == phrase.lower():
+            return True
+
+    # Check for low unique word density indicating repetition loop
+    words = clean.split()
+    if len(words) >= 4:
+        unique_ratio = len(set(words)) / len(words)
+        if unique_ratio <= 0.35:  # high repetition of same words
+            return True
+
+    # Check for domain prompt spill hallucinations (list of keywords)
+    prompt_keywords = ["रॉयल", "प्रॉपर्टीज़", "प्रॉपर्टीज", "प्लॉट", "जयपुर", "गज", "square", "feet", "sqft", "lakh", "लाख", "crore", "करोड़", "प्रिया"]
+    matched_keywords = [w for w in prompt_keywords if w in clean]
+    if len(matched_keywords) >= 4:
+        words_only = clean.replace(",", " ").replace(".", " ").replace("।", " ").split()
+        if words_only:
+            # Calculate how many words in the transcription are just keyword fragments
+            keyword_match_count = sum(1 for w in words_only if any(k in w for k in prompt_keywords))
+            keyword_density = keyword_match_count / len(words_only)
+            if keyword_density >= 0.7:  # 70% or more of the words are prompt vocabulary
+                return True
+
+    return False
+
+
+def transcribe_audio(audio_bytes: bytes, language: str = "hi") -> str:
+    """Transcribe audio using Groq Whisper."""
     wav_bytes = _pcm_to_wav(audio_bytes)
     client = get_client()
     model = os.getenv("GROQ_WHISPER_MODEL", "whisper-large-v3")
-
-    # Domain-vocabulary hint: real-estate + Hinglish terms Whisper should expect,
-    # written in the mixed script users actually speak in. This nudges Whisper's
-    # spelling/word choices toward these known terms instead of guessing blindly,
-    # which helps with accented or code-switched speech.
-    domain_prompt = (
-        "नमस्ते, प्रिया, रॉयल प्रॉपर्टीज़, प्लॉट, जयपुर, गज, square feet, sqft, "
-        "acre, bigha, lakh, लाख, crore, करोड़, budget, बजट, location, एरिया"
-    )
+    domain_prompt = "रॉयल प्रॉपर्टीज़"
 
     transcription = client.audio.transcriptions.create(
         file=("audio.wav", wav_bytes, "audio/wav"),
@@ -79,13 +144,20 @@ def transcribe_audio(audio_bytes: bytes, language: str = "hi") -> str:
         language=language,
         prompt=domain_prompt,
         response_format="text",
+        temperature=0.0,
     )
-    return str(transcription).strip()
+    text = str(transcription).strip()
+
+    if _looks_like_hallucination(text):
+        logger.warning("Hallucination detected, discarding: %s", text)
+        return ""
+
+    return text
 
 async def stream_llm_response_async(system_prompt: str, messages: list):
     """Call Groq LLM and yield raw text chunks asynchronously."""
     client = AsyncGroq(api_key=os.getenv("GROQ_API_KEY"))
-    model = os.getenv("GROQ_LLM_MODEL", "llama-3.1-8b-instant")
+    model = os.getenv("GROQ_LLM_MODEL", "llama-3.3-70b-versatile")
     all_messages = [{"role": "system", "content": system_prompt}] + messages
 
     try:

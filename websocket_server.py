@@ -24,11 +24,14 @@ logger = logging.getLogger(__name__)
 _sessions: dict = {}
 
 
-async def handle_connection(websocket, path: str):
+async def handle_connection(websocket, path: str = None):
     """
     Handle an Exotel Media Stream WebSocket connection.
     Path format can be: /ws/audio/{call_sid}?from={phone_number} or /ws/audio?from={phone_number}
     """
+    if not path:
+        path = getattr(websocket, "path", "") or (websocket.request.path if hasattr(websocket, "request") and websocket.request else "") or ""
+    
     parsed_url = urlparse(path)
     path_part = parsed_url.path
     
@@ -64,14 +67,14 @@ async def handle_connection(websocket, path: str):
 
                 pipeline = RealEstateVoicePipeline(call_sid, phone_number, websocket, stream_sid)
                 _sessions[call_sid] = pipeline
-                await pipeline.start()
+                asyncio.create_task(pipeline.start())
 
             elif event == "media" and pipeline:
-                # Audio chunk from caller (raw 16-bit PCM in Exotel)
+                # Audio chunk from caller (Exotel sends raw 16-bit PCM)
                 payload = data.get("media", {}).get("payload", "")
                 if payload:
-                    audio_bytes = base64.b64decode(payload)
-                    await pipeline.handle_audio_chunk(audio_bytes)
+                    pcm_bytes = base64.b64decode(payload)
+                    await pipeline.handle_audio_chunk(pcm_bytes)
 
             elif event == "stop":
                 logger.info("Received Exotel 'stop' event for call_sid=%s | data=%s", call_sid, json.dumps(data))

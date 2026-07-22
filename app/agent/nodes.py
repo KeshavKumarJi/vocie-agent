@@ -62,6 +62,9 @@ def build_state_context(state: ConversationState) -> str:
 def _call_llm(node: str, state: ConversationState, user_input: str) -> dict:
     """Call Groq LLM with node-specific Hindi prompt and return parsed JSON."""
     base_prompt = PROMPTS.get(node, PROMPTS["fallback"])
+    user_name = state.get("customer_name") or ""
+    base_prompt = base_prompt.replace("{user_name}", user_name)
+    
     system_prompt = base_prompt + build_state_context(state)
     messages = state["messages"] + [{"role": "user", "content": user_input}]
 
